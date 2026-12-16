@@ -1,0 +1,5 @@
+yt-dlp
+pillow
+# only needed for videos without subtitles (or --force-whisper):
+faster-whisper
+numpy

@@ -1,0 +1,10 @@
+{
+  "name": "yt-viewer",
+  "description": "Let Claude watch videos: downloads a YouTube video with yt-dlp, takes a frame every second, and syncs the frames with YouTube subtitles or a Whisper transcript.",
+  "version": "1.0.0",
+  "author": { "name": "kocpeel" },
+  "license": "MIT",
+  "homepage": "https://github.com/kocpeel/yt-viewer",
+  "repository": "https://github.com/kocpeel/yt-viewer",
+  "keywords": ["youtube", "video", "yt-dlp", "whisper", "transcript", "subtitles", "frames"]
+}
