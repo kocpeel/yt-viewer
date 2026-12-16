@@ -1,5 +1,9 @@
-yt-dlp
+# Not needed when uv is installed: ytview.py then installs everything itself in an isolated
+# environment and always runs the newest yt-dlp.
+yt-dlp[default,deno,curl-cffi]
 pillow
-# only needed for videos without subtitles (or --force-whisper):
-faster-whisper
 numpy
+# speech for videos without human subtitles:
+faster-whisper
+# optional, only for --diarize (speaker labels):
+# sherpa-onnx

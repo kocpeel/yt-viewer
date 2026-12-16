@@ -1,15 +1,22 @@
 {
   "name": "yt-viewer",
-  "owner": { "name": "kocpeel" },
-  "description": "Let Claude watch YouTube videos: frames every second synced with subtitles or a Whisper transcript.",
+  "owner": {
+    "name": "kocpeel"
+  },
+  "description": "Let Claude watch YouTube videos: frames at exact times synced with word-timed speech.",
   "plugins": [
     {
       "name": "yt-viewer",
       "source": "./",
-      "description": "Let Claude watch videos: yt-dlp download, a frame every second, subtitles or Whisper transcript, one synchronized timeline.",
-      "version": "1.0.0",
+      "description": "Let Claude watch videos: self-updating yt-dlp, frames at exact times without duplicates, word-timed subtitles or Whisper speech, speaker labels, one timeline.",
+      "version": "2.0.0",
       "category": "productivity",
-      "tags": ["youtube", "video", "whisper", "transcript"]
+      "tags": [
+        "youtube",
+        "video",
+        "whisper",
+        "transcript"
+      ]
     }
   ]
 }
