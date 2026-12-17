@@ -7,9 +7,9 @@
   "plugins": [
     {
       "name": "yt-viewer",
-      "source": "./",
-      "description": "Let Claude watch videos: self-updating yt-dlp, frames at exact times without duplicates, word-timed subtitles or Whisper speech, speaker labels, one timeline.",
-      "version": "2.0.0",
+      "source": "./plugin",
+      "description": "Let Claude watch videos: frames at exact times (every small change for charts and prices), word-timed subtitles or Whisper speech, speaker labels, one timeline.",
+      "version": "2.1.0",
       "category": "productivity",
       "tags": [
         "youtube",

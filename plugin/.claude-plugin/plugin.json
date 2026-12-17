@@ -1,7 +1,7 @@
 {
   "name": "yt-viewer",
-  "description": "Let Claude watch videos: always-current yt-dlp download (or just the part you ask about), frames at exact times with unchanged ones skipped, human subtitles or Whisper speech with word-level timing, optional speaker labels, one synchronized timeline.",
-  "version": "2.0.0",
+  "description": "Let Claude watch videos with the free ytview tool: frames at exact times (every small change kept for charts and prices), human subtitles or Whisper speech with word-level timing, optional speaker labels, one synchronized timeline.",
+  "version": "2.1.0",
   "author": {
     "name": "kocpeel"
   },
@@ -16,6 +16,7 @@
     "transcript",
     "subtitles",
     "frames",
-    "diarization"
+    "diarization",
+    "charts"
   ]
 }

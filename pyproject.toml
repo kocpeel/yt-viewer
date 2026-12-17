@@ -1,0 +1,50 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ytview"
+version = "2.1.0"
+description = "Let Claude watch videos: frames at exact times, word-timed speech, one synchronized timeline"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.9"
+authors = [{ name = "kocpeel" }]
+keywords = ["claude", "youtube", "video", "yt-dlp", "whisper", "transcript", "subtitles", "frames"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Operating System :: OS Independent",
+    "Topic :: Multimedia :: Video",
+]
+dependencies = [
+    # deno: the JavaScript runtime YouTube's challenges need; curl-cffi: browser impersonation
+    "yt-dlp[default,deno,curl-cffi]",
+    "pillow",
+    "numpy",
+    # speech for videos without usable subtitles
+    "faster-whisper",
+]
+
+[project.optional-dependencies]
+# speaker labels (--diarize)
+speakers = ["sherpa-onnx"]
+# NVIDIA libraries for Whisper on the GPU (about 1.2 GB), when no CUDA PyTorch is installed
+cuda = [
+    "nvidia-cublas-cu12; sys_platform != 'darwin'",
+    "nvidia-cudnn-cu12>=9,<10; sys_platform != 'darwin'",
+]
+# the MCP server for Claude Desktop chat (ytview-mcp)
+mcp = ["mcp>=2,<3; python_version >= '3.10'"]
+
+[project.scripts]
+ytview = "ytview:main"
+ytview-mcp = "ytview_mcp:main"
+
+[project.urls]
+Homepage = "https://github.com/kocpeel/yt-viewer"
+Issues = "https://github.com/kocpeel/yt-viewer/issues"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+py-modules = ["ytview", "ytview_mcp"]

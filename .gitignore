@@ -4,3 +4,5 @@ __pycache__/
 *.pyc
 .claude/settings.local.json
 .ruff_cache/
+build/
+*.egg-info/

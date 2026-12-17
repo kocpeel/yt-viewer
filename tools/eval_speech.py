@@ -23,7 +23,7 @@ import sys
 import time
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "skills" / "youtube-viewer" / "scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 import ytview  # noqa: E402
 
 FILLERS = {"um", "uh", "er", "ah", "hmm", "mm", "erm", "eee", "yyy", "eh", "hm", "mhm"}
@@ -74,7 +74,7 @@ def pct(xs: list[float], p: float) -> float:
 def fetch(vid: str, work: Path, lang: str) -> Path:
     d = work / vid
     d.mkdir(parents=True, exist_ok=True)
-    y = ytview.YtDlp(work / ".state")
+    y = ytview.YtDlp()
     url = f"https://www.youtube.com/watch?v={vid}"
     if not (d / f"video.{lang}.json3").exists() or not (d / f"video.{lang}-orig.json3").exists():
         info, _ = ytview.fetch_metadata(y, url)

@@ -1,28 +1,26 @@
 #!/usr/bin/env python3
-# /// script
-# requires-python = ">=3.9"
-# dependencies = [
-#     "yt-dlp[default,deno,curl-cffi]",
-#     "pillow",
-#     "numpy",
-#     "faster-whisper",
-# ]
-# ///
 """
-ytview 2 - let Claude "watch" a video.
+ytview 2.1 - let Claude "watch" a video.
 
-yt-dlp (kept up to date through uv) downloads the video; ffmpeg takes frames at exact
-timestamps; unchanged frames are skipped and the rest are tiled into timestamped
-contact sheets (plus an overview for long videos); speech comes from human subtitles
-aligned to word timing, from Whisper, or from YouTube auto-captions; optional speaker
-labels; everything lands in one timeline.md with word-level timing.
+yt-dlp downloads the video (or just the part you ask about); ffmpeg takes frames at exact
+timestamps; frames where nothing changed are skipped and the rest are tiled into
+timestamped contact sheets (plus an overview for long videos); speech comes from human
+subtitles aligned to word timing, from Whisper, or from YouTube auto-captions; optional
+speaker labels; everything lands in one timeline.md with word-level timing.
+
+Install once (with ffmpeg on PATH):
+    python -m pip install -U "git+https://github.com/kocpeel/yt-viewer"
+That brings yt-dlp, Pillow, numpy and faster-whisper; ytview itself installs nothing while it
+runs (see --check). faster-whisper and sherpa-onnx download their model files on first use.
 
 Usage:
-    python ytview.py URL                           # whole video
-    python ytview.py URL --from 11:40 --to 12:05   # one moment, finer frames, fast
-    python ytview.py URL --frame 11:52.3           # one exact full-resolution frame
-    python ytview.py URL --diarize                 # label speakers S1, S2, ...
-    python ytview.py --check | --list | --clean 30
+    ytview URL                           # whole video
+    ytview URL --from 11:40 --to 12:05   # one moment: every visible change, fast
+    ytview URL --sensitive               # whole video, small changes too (charts)
+    ytview URL --frame 11:52.3           # one exact full-resolution frame
+    ytview URL --diarize                 # label speakers S1, S2, ...
+    ytview --check | --list | --clean 30
+(or python -m ytview ..., or python ytview.py ... from a checkout)
 
 Results go to ~/claude-yt-viewer/<video id>/ (override with --out or YTVIEW_OUT).
 """
@@ -33,6 +31,7 @@ import bisect
 import collections
 import concurrent.futures
 import difflib
+import hashlib
 import importlib.util
 import json
 import math
@@ -43,7 +42,6 @@ import shutil
 import subprocess
 import sys
 import tarfile
-import tempfile
 import time
 import urllib.request
 from pathlib import Path
@@ -67,8 +65,11 @@ try:
 except Exception:
     pass
 
-VERSION = "2.0.0"
-YTDLP_SPEC = "yt-dlp[default,deno,curl-cffi]"  # curl-cffi: browser impersonation YouTube asks for
+VERSION = "2.1.0"
+# What --check and the error hints suggest installing. deno: the JavaScript runtime YouTube
+# needs; curl-cffi: the browser impersonation YouTube asks for.
+YTDLP_PIP = '"yt-dlp[default,deno,curl-cffi]"'
+CUDA_PIP = 'nvidia-cublas-cu12 "nvidia-cudnn-cu12>=9,<10"'
 VIDEO_EXTS = (".mp4", ".mkv", ".webm", ".mov", ".m4v")
 WARNINGS: list[str] = []
 
@@ -76,6 +77,9 @@ SEG_MODEL_URL = ("https://github.com/k2-fsa/sherpa-onnx/releases/download/speake
                  "sherpa-onnx-pyannote-segmentation-3-0.tar.bz2")
 EMB_MODEL_URL = ("https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/"
                  "wespeaker_en_voxceleb_resnet34_LM.onnx")
+# SHA-256 of the two model files, so a changed or corrupted download is never used
+SEG_MODEL_SHA256 = "220ad67ca923bef2fa91f2390c786097bf305bceb5e261d4af67b38e938e1079"
+EMB_MODEL_SHA256 = "ce2c5db3fb2c438f1d58de35577c951bc27ea0d41ef74968de4a480a1a59e39b"
 
 
 class UserError(Exception):
@@ -149,34 +153,35 @@ def dir_size(p: Path) -> int:
 
 
 # --------------------------------------------------------------------------- #
-# Environment: uv bootstrap and CUDA libraries
+# Environment: install hints and CUDA libraries (ytview installs nothing itself)
 # --------------------------------------------------------------------------- #
-NEEDED_MODULES = ("PIL", "numpy", "faster_whisper")
+def python_cmd() -> str:
+    """The command that starts the Python running ytview, for install hints."""
+    exe = sys.executable
+    for name in ("python3", "python"):
+        found = shutil.which(name)
+        try:
+            if found and os.path.samefile(found, exe):
+                return name
+        except OSError:
+            pass
+    return f'"{exe}"' if " " in exe else exe
+
+
+def pip_install(packages: str) -> str:
+    """The command that installs `packages` into the Python environment ytview runs in."""
+    prefix = sys.prefix.replace("\\", "/").lower()
+    no_pip = importlib.util.find_spec("pip") is None
+    if "/uv/tools/" in prefix or (no_pip and shutil.which("uv")):  # uv tool or uv venv: no pip in it
+        exe = f'"{sys.executable}"' if " " in sys.executable else sys.executable
+        return f"uv pip install --python {exe} -U {packages}"
+    if "/pipx/venvs/" in prefix:  # installed with pipx
+        return f"pipx runpip {Path(sys.prefix).name} install -U {packages}"
+    return f"{python_cmd()} -m pip install -U {packages}"
 
 
 def has_nvidia_gpu() -> bool:
     return sys.platform != "darwin" and shutil.which("nvidia-smi") is not None
-
-
-def maybe_bootstrap(argv: list[str]) -> int | None:
-    """If packages are missing and uv is installed, re-run this script in an isolated uv
-    environment built from the PEP 723 header above. Returns the exit code, or None to
-    continue in the current interpreter."""
-    if os.environ.get("YTVIEW_BOOTSTRAPPED"):
-        return None
-    missing = [m for m in NEEDED_MODULES if importlib.util.find_spec(m) is None]
-    uv = shutil.which("uv")
-    want_cuda = os.environ.get("YTVIEW_CUDA") == "1" and has_nvidia_gpu()  # opt-in: ~1.2 GB, downloaded once
-    if not uv or not (missing or (want_cuda and cuda_libs_missing())):
-        return None
-    cmd = [uv, "run", "--quiet"]
-    if want_cuda:
-        cmd += ["--with", "nvidia-cublas-cu12", "--with", "nvidia-cudnn-cu12>=9,<10"]
-    why = f"Missing Python packages ({', '.join(missing)})" if missing else "YTVIEW_CUDA=1"
-    log(f"{why}: running in an isolated uv environment"
-        f"{' with the NVIDIA CUDA libraries' if want_cuda else ''}. The first run installs it.")
-    cmd += ["--script", str(Path(__file__).resolve()), *argv]
-    return subprocess.call(cmd, env=dict(child_env(), YTVIEW_BOOTSTRAPPED="1"))
 
 
 _CUDA_PREFIXES = ("libcudart", "libcublasLt", "libcublas", "libcudnn_graph", "libcudnn_engines",
@@ -262,17 +267,15 @@ def gpu_status() -> tuple[bool, str]:
         return _GPU
     missing = cuda_libs_missing()
     if missing:
-        how = ("set YTVIEW_CUDA=1 and run again (uv downloads about 1.2 GB of NVIDIA libraries once)"
-               if shutil.which("uv") else 'pip install nvidia-cublas-cu12 "nvidia-cudnn-cu12>=9,<10"')
         _GPU = (False, f"NVIDIA GPU found but {', '.join(missing)} cannot be loaded, so Whisper cannot use it. "
-                       f"To fix: {how}")
+                       f"To fix (about 1.2 GB, once): {pip_install(CUDA_PIP)}")
     else:
         _GPU = (True, f"{n} CUDA GPU(s)")
     return _GPU
 
 
 # --------------------------------------------------------------------------- #
-# yt-dlp: always the newest version through uvx, with a nightly fallback
+# yt-dlp: the copy you installed (ytview never installs or updates it)
 # --------------------------------------------------------------------------- #
 PERMANENT_ERRORS = ("video unavailable", "private video", "has been removed", "members-only",
                     "join this channel", "not available in your country", "confirm your age",
@@ -292,6 +295,57 @@ def local_ytdlp_version() -> str | None:
         return None
 
 
+def exe_version(exe: str) -> str | None:
+    try:
+        r = subprocess.run([exe, "--version"], capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           timeout=60, env=child_env())
+    except Exception:
+        return None
+    out = r.stdout.strip().splitlines()
+    return out[-1].strip() if r.returncode == 0 and out else None
+
+
+def version_age_days(v: str | None) -> float | None:
+    """yt-dlp versions are release dates, e.g. 2026.12.12."""
+    m = re.match(r"(\d{4})\.(\d{1,2})\.(\d{1,2})", v or "")
+    if not m:
+        return None
+    y, mo, d = map(int, m.groups())
+    try:
+        return max(0.0, (time.time() - time.mktime((y, mo, d, 0, 0, 0, 0, 0, -1))) / 86400)
+    except (OverflowError, ValueError):
+        return None
+
+
+def uv_tool_dirs() -> list[Path]:
+    dirs = [Path.home() / ".local" / "share" / "uv" / "tools"]
+    for var, sub in (("UV_TOOL_DIR", ()), ("APPDATA", ("uv", "tools"))):
+        if os.environ.get(var):
+            dirs.append(Path(os.environ[var]).joinpath(*sub))
+    return dirs
+
+
+def update_command(exe: str) -> str:
+    """How to update the yt-dlp at `exe`, judged by where it is installed."""
+    p = Path(exe).resolve()
+    s = str(p).replace("\\", "/").lower()
+    if "/uv/tools/" in s or ("/.local/bin/" in s and any((d / "yt-dlp").is_dir() for d in uv_tool_dirs())):
+        return "uv tool upgrade yt-dlp"
+    for marker, cmd in (("pipx", "pipx upgrade yt-dlp"), ("winget", "winget upgrade yt-dlp"),
+                        ("/scoop/", "scoop update yt-dlp"), ("chocolatey", "choco upgrade yt-dlp"),
+                        ("homebrew", "brew upgrade yt-dlp"), ("/cellar/", "brew upgrade yt-dlp"),
+                        ("linuxbrew", "brew upgrade yt-dlp")):
+        if marker in s:
+            return cmd
+    for py in (p.parent / "python.exe", p.parent / "python3", p.parent / "python", p.parent.parent / "python.exe"):
+        if py.is_file():  # installed with pip into that Python
+            q = f'"{py}"' if " " in str(py) else str(py)
+            return f"{q} -m pip install -U {YTDLP_PIP}"
+    if s.startswith("/usr/bin/"):
+        return "update it with the system package manager (or use the standalone yt-dlp)"
+    return "yt-dlp -U"
+
+
 def last_error_line(text: str) -> str:
     lines = [l.strip() for l in text.splitlines() if l.strip()]
     errs = [l for l in lines if l.startswith("ERROR")]
@@ -299,109 +353,114 @@ def last_error_line(text: str) -> str:
 
 
 class YtDlp:
-    def __init__(self, state_dir: Path, cookies_from: str | None = None):
-        self.state_dir = state_dir
-        self.cookies_from = cookies_from
-        self.uvx = shutil.which("uvx")
-        self.used: str | None = None
+    """Runs the yt-dlp that is installed, on PATH or as a module of this Python, the newest
+    first. ytview never installs or updates it; its errors say how to."""
 
-    def latest_version(self, refresh: bool = False) -> str | None:
-        """Newest stable yt-dlp on PyPI, checked at most once a day (needs uvx)."""
-        f = self.state_dir / "yt-dlp-latest.json"
-        try:
-            cached = json.loads(f.read_text(encoding="utf-8"))
-        except Exception:
-            cached = {}
-        if not refresh and cached.get("version") and time.time() - cached.get("checked", 0) < 86400:
-            return cached["version"]
-        log("Checking for the newest yt-dlp...")
-        try:
-            r = subprocess.run([self.uvx, "--from", f"{YTDLP_SPEC}@latest", "yt-dlp", "--version"],
-                               capture_output=True, text=True, encoding="utf-8", errors="replace",
-                               timeout=900, env=child_env())
-            v = r.stdout.strip().splitlines()[-1].strip() if r.returncode == 0 and r.stdout.strip() else None
-        except Exception:
-            v = None
-        if v:
-            f.parent.mkdir(parents=True, exist_ok=True)
-            f.write_text(json.dumps({"version": v, "checked": time.time()}), encoding="utf-8")
-            return v
-        return cached.get("version")
+    def __init__(self) -> None:
+        self.used: str | None = None
+        self._found: list[dict] | None = None
 
     @staticmethod
-    def js_args(module: bool) -> list[str]:
-        args: list[str] = []
-        if not shutil.which("deno"):
-            for runtime in ("node", "bun"):
-                if shutil.which(runtime):
-                    args += ["--js-runtimes", runtime]
-                    break
-        if module and importlib.util.find_spec("yt_dlp_ejs") is None:
-            args += ["--remote-components", "ejs:github"]
-        return args
+    def js_args() -> list[str]:
+        """yt-dlp uses deno for YouTube's JavaScript; Node.js or Bun have to be named."""
+        if shutil.which("deno"):
+            return []
+        for runtime in ("node", "bun"):
+            if shutil.which(runtime):
+                return ["--js-runtimes", runtime]
+        return []
 
-    def candidates(self):
-        """Newest stable via uvx, then nightly via uvx, then whatever is installed locally."""
+    def found(self) -> list[dict]:
+        """Installed copies, newest first: {label, cmd, version, update}."""
+        if self._found is not None:
+            return self._found
+        cands: list[dict] = []
         override = os.environ.get("YTVIEW_YTDLP")
         if override:
-            yield "YTVIEW_YTDLP", shlex.split(override, posix=os.name != "nt")
-            return
-        if self.uvx:
-            v = self.latest_version()
-            spec = f"{YTDLP_SPEC}=={v}" if v else YTDLP_SPEC
-            yield f"yt-dlp {v or 'latest'} via uvx", [self.uvx, "--from", spec, "yt-dlp"]
-            yield "yt-dlp nightly via uvx", [self.uvx, "--prerelease", "allow", "--from", f"{YTDLP_SPEC}@latest", "yt-dlp"]
-        if importlib.util.find_spec("yt_dlp"):
-            yield f"yt-dlp {local_ytdlp_version()} (python module)", [sys.executable, "-m", "yt_dlp", *self.js_args(True)]
-        elif shutil.which("yt-dlp"):
-            yield "yt-dlp (PATH)", ["yt-dlp", *self.js_args(False)]
-        elif not self.uvx:
-            raise UserError('yt-dlp not found. Install uv (https://docs.astral.sh/uv/) so ytview can always run '
-                            'the newest yt-dlp, or: pip install -U "yt-dlp[default,deno]"')
+            cands.append({"label": "yt-dlp from YTVIEW_YTDLP", "cmd": shlex.split(override, posix=os.name != "nt"),
+                          "version": None, "update": "update the yt-dlp that YTVIEW_YTDLP runs"})
+        else:
+            exe = shutil.which("yt-dlp")
+            if exe:
+                cands.append({"label": f"yt-dlp at {exe}", "cmd": [exe], "version": exe_version(exe),
+                              "update": update_command(exe)})
+            if importlib.util.find_spec("yt_dlp"):
+                mod = {"label": "yt-dlp Python module", "cmd": [sys.executable, "-m", "yt_dlp"],
+                       "version": local_ytdlp_version(), "update": pip_install(YTDLP_PIP)}
+                if not cands or cands[0]["version"] != mod["version"]:  # same version: the same installation
+                    cands.append(mod)
+            cands.sort(key=lambda c: c["version"] or "", reverse=True)
+        for c in cands:
+            if c["version"]:
+                c["label"] = c["label"].replace("yt-dlp", f"yt-dlp {c['version']}", 1)
+        self._found = cands
+        return cands
+
+    @staticmethod
+    def install_hint() -> str:
+        return ("yt-dlp is not installed (ytview installs nothing itself). Install it with: "
+                f"{pip_install(YTDLP_PIP)}  (or: winget install yt-dlp / brew install yt-dlp)")
 
     def hint(self, text: str) -> str:
         low = text.lower()
         if any(p in low for p in COOKIE_ERRORS):
-            return ("YouTube wants a signed-in session for this video: retry with --cookies-from chrome "
-                    "(or firefox / edge / brave).")
+            return ("YouTube wants a signed-in session for this video (age limit, members-only or a bot check). "
+                    "ytview does not use logins, so it cannot get this video; a bot check often passes later.")
         if any(p in low for p in PERMANENT_ERRORS):
             return ("The video cannot be reached: wrong link, removed, private, region-locked, or a stream "
                     "with no recording. A newer yt-dlp would not help.")
-        if not self.uvx:
-            return ('yt-dlp may be outdated or lack a JavaScript runtime. Install uv (https://docs.astral.sh/uv/) so '
-                    'ytview always uses the newest yt-dlp, or run: pip install -U "yt-dlp[default,deno]"')
-        return ("Even the newest yt-dlp failed. YouTube may be rate-limiting this network: try later, "
-                "or with --cookies-from chrome.")
+        found = self.found()
+        if not found:
+            return self.install_hint()
+        best = found[0]
+        age = version_age_days(best["version"])
+        if age is not None and age < 21:
+            return (f"yt-dlp {best['version']} is recent, so YouTube may be limiting this network: try again later. "
+                    f"If it keeps failing, update yt-dlp: {best['update']}")
+        old = f"yt-dlp {best['version']} is {age:.0f} days old. " if age is not None else ""
+        return f"{old}YouTube changes often and an outdated yt-dlp is the usual cause. Update it: {best['update']}"
 
-    def _check_warnings(self, text: str, label: str) -> None:
+    @staticmethod
+    def _check_warnings(text: str, c: dict) -> None:
         low = text.lower()
-        if "uvx" not in label and ("n challenge" in low or "formats may be missing" in low
-                                   or "javascript runtime" in low):
-            warn("yt-dlp could not solve YouTube's JavaScript challenge, so some formats were unavailable. "
-                 + self.hint(""))
+        if "n challenge" in low or "formats may be missing" in low or "javascript runtime" in low:
+            if any(shutil.which(r) for r in ("deno", "node", "bun")):
+                fix = f"updating yt-dlp usually fixes this: {c['update']}"
+            else:
+                fix = f"it needs a JavaScript runtime: install deno ({pip_install('deno')}) or Node.js"
+            warn(f"yt-dlp could not solve YouTube's JavaScript challenge, so some formats were missing; {fix}")
 
     def run(self, args: list[str], what: str, stream: bool = False, retry_args: list[str] | None = None) -> str:
-        """Run yt-dlp, moving on to the next candidate on failure. retry_args (if given) replace args
-        after the first failure, e.g. to extract afresh instead of reusing saved video information."""
-        common = ["--no-playlist"] + (["--cookies-from-browser", self.cookies_from] if self.cookies_from else [])
+        """Run yt-dlp; on failure try again with retry_args (e.g. extracting afresh instead of
+        reusing saved video information), then with the other installed copies."""
+        found = self.found()
+        if not found:
+            raise UserError(self.install_hint())
+        attempts = [(c, args) for c in found]
+        if retry_args:
+            attempts = [(found[0], args)] + [(c, retry_args) for c in found]
         tail = ""
-        for n, (label, base) in enumerate(self.candidates()):
-            cmd = [*base, *common, *(retry_args if n and retry_args else args)]
-            rc, out, tail = (_stream_cmd if stream else _capture_cmd)(cmd)
+        for n, (c, a) in enumerate(attempts):
+            rc, out, tail = (_stream_cmd if stream else _capture_cmd)([*c["cmd"], *self.js_args(), "--no-playlist", *a])
             if rc == 0:
-                if self.used != label:
-                    log(f"Using {label}")
-                self.used = label
-                self._check_warnings(tail, label)
+                if self.used != c["label"]:
+                    log(f"Using {c['label']}")
+                self.used = c["label"]
+                self._check_warnings(tail, c)
                 return out
-            if any(p in tail.lower() for p in PERMANENT_ERRORS):
+            if any(p in tail.lower() for p in PERMANENT_ERRORS) or n + 1 == len(attempts):
                 break
-            log(f"{label} failed ({last_error_line(tail)[:160]}); trying the next yt-dlp...")
+            nxt = attempts[n + 1][0]
+            log(f"{c['label']} failed ({last_error_line(tail)[:160]}); trying "
+                + ("again with fresh video information" if nxt is c else nxt["label"]) + "...")
         raise UserError(f"yt-dlp could not get the {what}: {last_error_line(tail)}\nHint: {self.hint(tail)}")
 
 
 def _capture_cmd(cmd: list[str]) -> tuple[int, str, str]:
-    r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=child_env())
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=child_env())
+    except OSError as e:
+        return 127, "", f"ERROR: cannot run {cmd[0]}: {e}"
     return r.returncode, r.stdout, r.stderr
 
 
@@ -410,8 +469,11 @@ def _stream_cmd(cmd: list[str]) -> tuple[int, str, str]:
     tail: collections.deque[str] = collections.deque(maxlen=80)
     shown: set[str] = set()
     last = 0.0
-    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                         encoding="utf-8", errors="replace", env=child_env())
+    try:
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                             encoding="utf-8", errors="replace", env=child_env())
+    except OSError as e:
+        return 127, "", f"ERROR: cannot run {cmd[0]}: {e}"
     assert p.stdout is not None
     for line in p.stdout:
         line = line.rstrip()
@@ -540,8 +602,7 @@ def plan_speech(mode: str, tracks: dict, gpu_ok: bool, whisper_ok: bool, is_loca
         return {"kind": "none"}
     if mode == "whisper":
         if not whisper_ok:
-            raise UserError("Whisper requested but faster-whisper is not installed: pip install faster-whisper "
-                            "(or install uv)")
+            raise UserError(f"Whisper requested but faster-whisper is not installed: {pip_install('faster-whisper')}")
         return {"kind": "whisper"}
     t = tracks or {}
     if not is_local:
@@ -555,7 +616,7 @@ def plan_speech(mode: str, tracks: dict, gpu_ok: bool, whisper_ok: bool, is_loca
             return {"kind": "manual-unverified", "track": t["manual"], "align": None}
     if whisper_ok:
         return {"kind": "whisper"}
-    warn("No subtitles and no Whisper (pip install faster-whisper): the timeline has no speech.")
+    warn(f"No subtitles and no Whisper ({pip_install('faster-whisper')}): the timeline has no speech.")
     return {"kind": "none"}
 
 
@@ -729,6 +790,18 @@ def _download_file(url: str, dest: Path) -> None:
     part.replace(dest)
 
 
+def _accept_if_sha256(part: Path, dest: Path, sha256: str) -> None:
+    """Move a finished download into place only if it is exactly the expected file."""
+    h = hashlib.sha256()
+    with open(part, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    if h.hexdigest() != sha256:
+        part.unlink()
+        raise RuntimeError(f"{dest.name} does not match its known SHA-256, so it was not used")
+    part.replace(dest)
+
+
 def ensure_diarization_models(models_dir: Path) -> tuple[Path, Path]:
     models_dir.mkdir(parents=True, exist_ok=True)
     seg = models_dir / "pyannote-segmentation-3.0.onnx"
@@ -737,67 +810,54 @@ def ensure_diarization_models(models_dir: Path) -> tuple[Path, Path]:
         log("Downloading the speaker segmentation model (7 MB, sherpa-onnx)...")
         tmp = models_dir / "segmentation.tar.bz2"
         _download_file(SEG_MODEL_URL, tmp)
-        with tarfile.open(tmp, "r:bz2") as tf:
+        part = seg.with_name(seg.name + ".part")
+        with tarfile.open(tmp, "r:bz2") as tf:  # only the model's bytes are read, no paths are extracted
             member = next(m for m in tf.getmembers() if m.isfile() and m.name.endswith("/model.onnx"))
             src = tf.extractfile(member)
             assert src is not None
-            with src, open(seg, "wb") as dst:
+            with src, open(part, "wb") as dst:
                 shutil.copyfileobj(src, dst)
         tmp.unlink()
+        _accept_if_sha256(part, seg, SEG_MODEL_SHA256)
     if not emb.exists():
         log("Downloading the speaker embedding model (27 MB, sherpa-onnx)...")
-        _download_file(EMB_MODEL_URL, emb)
+        part = emb.with_name(emb.name + ".part")
+        _download_file(EMB_MODEL_URL, part)
+        _accept_if_sha256(part, emb, EMB_MODEL_SHA256)
     return seg, emb
 
 
-def diarize_worker(argv: list[str]) -> int:
-    """Runs where sherpa-onnx is importable (possibly a separate uv environment)."""
-    audio_path, out_path, seg, emb, num = argv[:5]
-    import numpy as np
-    import sherpa_onnx
-
-    threads = max(1, min(8, os.cpu_count() or 1))
-    cfg = sherpa_onnx.OfflineSpeakerDiarizationConfig(
-        segmentation=sherpa_onnx.OfflineSpeakerSegmentationModelConfig(
-            pyannote=sherpa_onnx.OfflineSpeakerSegmentationPyannoteModelConfig(model=seg), num_threads=threads),
-        embedding=sherpa_onnx.SpeakerEmbeddingExtractorConfig(model=emb, num_threads=threads),
-        clustering=sherpa_onnx.FastClusteringConfig(num_clusters=int(num), threshold=0.7),  # 0.5 over-splits
-        min_duration_on=0.3, min_duration_off=0.5)
-    if not cfg.validate():
-        print("invalid diarization config", file=sys.stderr)
-        return 1
-    sd = sherpa_onnx.OfflineSpeakerDiarization(cfg)
-    samples = np.fromfile(audio_path, dtype=np.float32)
-    result = sd.process(samples).sort_by_start_time()
-    Path(out_path).write_text(json.dumps([{"start": r.start, "end": r.end, "speaker": r.speaker} for r in result]),
-                              encoding="utf-8")
-    return 0
-
-
 def diarize(audio, models_dir: Path, num_speakers: int | None) -> list[dict] | None:
+    if importlib.util.find_spec("sherpa_onnx") is None:
+        warn(f"Speaker labels need sherpa-onnx, which is not installed: {pip_install('sherpa-onnx')}")
+        return None
     try:
         seg, emb = ensure_diarization_models(models_dir)
     except Exception as e:
         warn(f"Could not download the speaker models ({e}); no speaker labels.")
         return None
     log("Labelling speakers (sherpa-onnx)...")
-    with tempfile.TemporaryDirectory() as td:
-        ap, op = Path(td) / "audio.f32", Path(td) / "turns.json"
-        audio.tofile(ap)
-        wargs = [str(ap), str(op), str(seg), str(emb), str(num_speakers or -1)]
-        if importlib.util.find_spec("sherpa_onnx"):
-            rc = diarize_worker(wargs)
-        elif shutil.which("uv"):
-            rc = subprocess.call([shutil.which("uv"), "run", "--quiet", "--no-project", "--with", "sherpa-onnx",
-                                  "--with", "numpy", "python", str(Path(__file__).resolve()), "--diarize-worker", *wargs],
-                                 env=child_env())
-        else:
-            warn("Speaker labels need sherpa-onnx: pip install sherpa-onnx (or install uv).")
-            return None
-        if rc != 0 or not op.exists():
-            warn("Speaker labelling failed; continuing without it.")
-            return None
-        return json.loads(op.read_text(encoding="utf-8"))
+    try:
+        import numpy as np
+        import sherpa_onnx
+
+        threads = max(1, min(8, os.cpu_count() or 1))
+        cfg = sherpa_onnx.OfflineSpeakerDiarizationConfig(
+            segmentation=sherpa_onnx.OfflineSpeakerSegmentationModelConfig(
+                pyannote=sherpa_onnx.OfflineSpeakerSegmentationPyannoteModelConfig(model=str(seg)),
+                num_threads=threads),
+            embedding=sherpa_onnx.SpeakerEmbeddingExtractorConfig(model=str(emb), num_threads=threads),
+            clustering=sherpa_onnx.FastClusteringConfig(num_clusters=int(num_speakers or -1),
+                                                        threshold=0.7),  # 0.5 over-splits voices
+            min_duration_on=0.3, min_duration_off=0.5)
+        if not cfg.validate():
+            raise RuntimeError("invalid diarization config")
+        samples = np.ascontiguousarray(audio, dtype=np.float32)
+        result = sherpa_onnx.OfflineSpeakerDiarization(cfg).process(samples).sort_by_start_time()
+        return [{"start": r.start, "end": r.end, "speaker": r.speaker} for r in result]
+    except Exception as e:
+        warn(f"Speaker labelling failed ({str(e)[:160]}); continuing without it.")
+        return None
 
 
 def assign_speakers(segments: list[dict], turns: list[dict] | None) -> int:
@@ -958,37 +1018,68 @@ def extract_frames(media: Path, frames_dir: Path, interval: float, width: int, *
     return frames
 
 
-def _small_gray(path: Path):
+def _thumbs(path: Path):
+    """Grayscale thumbnails for change detection: 320x176 (details) and 160x88 (big changes)."""
     import numpy as np
     from PIL import Image
 
     with Image.open(path) as im:
-        im.draft("L", (160, 90))
-        return np.asarray(im.convert("L").resize((160, 90)), dtype=np.int16)[:88]
+        im.draft("L", (320, 180))
+        g = np.asarray(im.convert("L").resize((320, 180)), dtype=np.int16)[:176]
+    return g, g.reshape(88, 2, 160, 2).mean(axis=(1, 3))
 
 
 def block_diff(a, b) -> float:
-    """Largest mean change of any 8x8 block of a 160x88 thumbnail (0-255). A global mean
-    misses small changes such as a tick appearing on a slide; this does not."""
+    """Largest mean change of any 8x8 block of a 160x88 thumbnail (0-255): a big change such as
+    a new slide, a scene or a tick appearing. A cursor or a changed digit stays below 10."""
     import numpy as np
 
     return float(np.abs(a - b).astype(np.float32).reshape(11, 8, 20, 8).mean(axis=(1, 3)).max())
 
 
-def scan_frames(frames: list[dict], root: Path, threshold: float, max_gap: float, enabled: bool) -> list[int]:
-    """Indices of frames to show: the picture changed since the last shown frame, or max_gap passed."""
+DETAIL_NOISE = 24   # a pixel counts as changed above this (0-255); video compression noise stays below
+DETAIL_PIXELS = 4   # changed pixels in one 8x8 block of the 320x176 thumbnail that make a visible change
+
+
+def detail_diff(a, b) -> int:
+    """Clearly changed pixels in the busiest 8x8 block of a 320x176 thumbnail. Catches what
+    block_diff averages away: a new price on a chart, a growing line, a typed character."""
+    import numpy as np
+
+    return int((np.abs(a - b) > DETAIL_NOISE).reshape(22, 8, 40, 8).sum(axis=(1, 3)).max())
+
+
+def scan_frames(frames: list[dict], root: Path, threshold: float, max_gap: float,
+                mode: str = "normal") -> tuple[list[int], set[int], int]:
+    """Which frames to show. "all": every one. "sensitive": every frame where anything visibly
+    changed since the last shown one. "normal": big changes only; small ones (a price, a cursor)
+    are noted, not shown. A frame is also shown when max_gap seconds passed.
+    Returns (shown indices, shown indices followed by small changes, frames skipped despite one)."""
+    if mode == "all":
+        return list(range(len(frames))), set(), 0
     keep: list[int] = []
-    last_kept = None
+    busy: set[int] = set()
+    skipped = 0
+    last = prev = None
     last_t = -1e9
-    for i, fr in enumerate(frames):
-        if not enabled:
-            keep.append(i)
-            continue
-        g = _small_gray(root / fr["file"])
-        if last_kept is None or fr["t"] - last_t >= max_gap or block_diff(g, last_kept) >= threshold:
-            keep.append(i)
-            last_kept, last_t = g, fr["t"]
-    return keep
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4)) as ex:
+        for c0 in range(0, len(frames), 64):
+            thumbs = list(ex.map(lambda fr: _thumbs(root / fr["file"]), frames[c0:c0 + 64]))
+            for i, cur in enumerate(thumbs, start=c0):
+                if last is None or frames[i]["t"] - last_t >= max_gap:
+                    show = True
+                elif mode == "sensitive":
+                    show = detail_diff(cur[0], last[0]) >= DETAIL_PIXELS
+                else:
+                    show = block_diff(cur[1], last[1]) >= threshold
+                    if not show and detail_diff(cur[0], prev[0]) >= DETAIL_PIXELS:
+                        skipped += 1
+                        busy.add(keep[-1])
+                if show:
+                    keep.append(i)
+                    last, last_t = cur, frames[i]["t"]
+                prev = cur
+    return keep, busy, skipped
 
 
 def _font(size: int):
@@ -1031,28 +1122,31 @@ def render_grid(tiles: list[tuple[Path, str]], dest: Path, cols: int, tile_w: in
 
 
 def build_sheets(frames, keep, root: Path, cols: int, rows: int, tile_w: int, interval: float,
-                 dedupe: bool, end_t: float) -> list[dict]:
+                 dedupe: bool, end_t: float, busy: set[int] | None = None) -> list[dict]:
+    """busy: shown frames whose picture stays but small details change meanwhile ("(6s*)")."""
     sheets_dir = root / "sheets"
     if sheets_dir.exists():
         shutil.rmtree(sheets_dir)
-    kept = [frames[i] for i in keep]
+    busy = busy or set()
     dec = 1 if interval < 1 else 0
     tiles = []
-    for j, fr in enumerate(kept):
-        nxt = kept[j + 1]["t"] if j + 1 < len(kept) else end_t
+    for j, i in enumerate(keep):
+        fr = frames[i]
+        nxt = frames[keep[j + 1]]["t"] if j + 1 < len(keep) else end_t
         hold = max(0.0, nxt - fr["t"])
         label = fmt_ts(fr["t"], dec)
         if dedupe and hold >= max(2.0, 2 * interval):
-            label += f" ({hold:.0f}s)"
-        tiles.append((fr, hold, label))
+            label += f" ({hold:.0f}s{'*' if i in busy else ''})"
+        tiles.append((fr, hold, label, i in busy))
     per = cols * rows
     chunks = [tiles[i:i + per] for i in range(0, len(tiles), per)]
-    jobs = [([(root / fr["file"], label) for fr, _, label in chunk], sheets_dir / f"sheet_{n:03d}.jpg")
+    jobs = [([(root / fr["file"], label) for fr, _, label, _ in chunk], sheets_dir / f"sheet_{n:03d}.jpg")
             for n, chunk in enumerate(chunks)]
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4)) as ex:
         sizes = list(ex.map(lambda job: render_grid(job[0], job[1], cols, tile_w), jobs))
     return [{"file": f"sheets/sheet_{n:03d}.jpg", "start": chunk[0][0]["t"], "size": list(sizes[n]),
-             "tiles": [{"t": fr["t"], "hold": round(hold, 2), "frame": fr["file"]} for fr, hold, _ in chunk]}
+             "tiles": [{"t": fr["t"], "hold": round(hold, 2), "frame": fr["file"],
+                        **({"small_changes": True} if b else {})} for fr, hold, _, b in chunk]}
             for n, chunk in enumerate(chunks)]
 
 
@@ -1109,7 +1203,7 @@ def write_transcript_files(out_dir: Path, segments: list[dict]) -> None:
 
 
 def write_timeline(path: Path, info: dict, *, sheets, lines, speech: dict, interval: float, n_frames: int,
-                   n_kept: int, dedupe: bool, overview: list[str], t0: float, t1: float, rng=None,
+                   n_kept: int, mode: str, overview: list[str], t0: float, t1: float, rng=None,
                    speakers: int = 0) -> None:
     title = info.get("title") or path.parent.name
     head = [f"# {title}" + (f" - {fmt_ts(t0)} to {fmt_ts(t1)}" if rng else ""), "", UNTRUSTED_NOTE, ""]
@@ -1119,9 +1213,14 @@ def write_timeline(path: Path, info: dict, *, sheets, lines, speech: dict, inter
     head.append(f"- **Span:** {fmt_ts(t0)}-{fmt_ts(t1)} (video length {fmt_ts(info.get('duration') or t1)})")
     if sheets:
         frames_line = f"- **Frames:** first frame of every {interval:g}s, labelled with its exact time"
-        if dedupe:
-            frames_line += (f"; {n_kept} of {n_frames} shown (frames where nothing changed are skipped, "
-                            "\"(6s)\" on a tile = the picture stays for 6 s)")
+        if mode == "sensitive":
+            frames_line += (f"; {n_kept} of {n_frames} shown: every frame where anything visibly changed "
+                            "(\"(6s)\" on a tile = nothing changes for 6 s)")
+        elif mode == "normal":
+            frames_line += (f"; {n_kept} of {n_frames} shown: frames with a big change such as a new slide or "
+                            "scene. \"(6s)\" on a tile = the picture stays for 6 s; \"(6s*)\" = it stays, but small "
+                            "details change meanwhile (numbers, a chart line, the cursor) and are not shown: "
+                            "run with `--sensitive` to see them")
         head.append(frames_line)
         head.append(f"- **Full frames:** `frames/` (one per {interval:g}s; any exact moment: `--frame mm:ss.s`)")
         head.append(f"- **Reading all {len(sheets)} sheets costs about {est_tokens(sheets) // 1000 + 1}k tokens**")
@@ -1163,49 +1262,63 @@ def write_timeline(path: Path, info: dict, *, sheets, lines, speech: dict, inter
 # Commands
 # --------------------------------------------------------------------------- #
 def cmd_check(base: Path) -> int:
-    ok = True
+    """Report what is installed and print the commands for what is missing (installs nothing)."""
+    print(f"ytview {VERSION}, Python {sys.version.split()[0]} ({sys.executable})")
+    need: list[str] = []   # required pip packages
+    extra: list[str] = []  # recommended pip packages
 
-    def row(good: bool, name: str, detail: str, hint: str = "") -> None:
-        print(f"  {'OK     ' if good else 'MISSING'}  {name:16s} {detail}{'' if good or not hint else '  -> ' + hint}")
+    def row(state: str, name: str, detail: str = "", fix: str = "") -> None:
+        print(f"  {state:8s} {name:15s} {detail}".rstrip())
+        if fix:
+            print(f"  {'':8s} {'':15s} -> {fix}")
 
-    print(f"ytview {VERSION}")
+    tools = [t for t in ("ffmpeg", "ffprobe") if shutil.which(t)]
     for tool in ("ffmpeg", "ffprobe"):
-        found = shutil.which(tool)
-        row(bool(found), tool, found or "", "winget install ffmpeg / brew install ffmpeg / apt install ffmpeg")
-        ok &= bool(found)
-    for mod, pipname, need in (("PIL", "pillow", "required"), ("numpy", "numpy", "required"),
-                               ("faster_whisper", "faster-whisper", "speech without subtitles")):
-        found = importlib.util.find_spec(mod) is not None
-        row(found, pipname, f"({need})", f"pip install {pipname}  (or install uv: everything installs itself)")
-        if need == "required" and not found and not shutil.which("uv"):
-            ok = False
-    uvx = shutil.which("uvx")
-    row(bool(uvx), "uv", "newest yt-dlp + isolated packages" if uvx else "",
-        "recommended: https://docs.astral.sh/uv/getting-started/installation/")
-    yd = YtDlp(base / ".state")
-    if uvx:
-        v = yd.latest_version()
-        row(bool(v), "yt-dlp", f"{v} via uvx, checked daily, with its own JavaScript runtime (deno)")
+        row("OK" if tool in tools else "MISSING", tool, shutil.which(tool) or "")
+    for mod, pkg in (("PIL", "pillow"), ("numpy", "numpy")):
+        have = importlib.util.find_spec(mod) is not None
+        row("OK" if have else "MISSING", pkg)
+        if not have:
+            need.append(pkg)
+    found = YtDlp().found()
+    if not found:
+        row("MISSING", "yt-dlp", "downloads the videos")
+        need.insert(0, YTDLP_PIP)
+    for i, c in enumerate(found):  # the first (newest) is used; the others only if it fails
+        age = version_age_days(c["version"])
+        old = i == 0 and age is not None and age > 30  # YouTube changes every few weeks; so does yt-dlp
+        detail = c["label"] + (f", {age:.0f} days old" if age is not None else "") + ("" if i == 0 else ", backup")
+        row("OLD" if old else ("OK" if i == 0 else "-"), "yt-dlp", detail, f"update: {c['update']}" if old else "")
+    js = next((r for r in ("deno", "node", "bun") if shutil.which(r)), None)
+    row("OK" if js else "MISSING", "JS runtime", (js or "none") + " (for YouTube's JavaScript challenge)")
+    if not js and YTDLP_PIP not in need:
+        need.append("deno")
+    if importlib.util.find_spec("yt_dlp") and importlib.util.find_spec("yt_dlp_ejs") is None:
+        row("MISSING", "yt-dlp-ejs", "the yt-dlp in this Python lacks its YouTube challenge solver")
+        if YTDLP_PIP not in need:
+            need.append(YTDLP_PIP)
+    fw = importlib.util.find_spec("faster_whisper") is not None
+    row("OK" if fw else "-", "faster-whisper", "Whisper speech for videos without subtitles"
+        + ("" if fw else " (recommended)"))
+    if fw:
+        gpu_ok, note = gpu_status()
+        row("OK" if gpu_ok else "-", "Whisper GPU", note)
     else:
-        v = local_ytdlp_version()
-        age = None
-        if v and re.match(r"\d{4}\.\d{2}\.\d{2}", v):
-            y, m, d = map(int, v.split(".")[:3])
-            age = (time.time() - time.mktime((y, m, d, 0, 0, 0, 0, 0, -1))) / 86400
-        fresh = age is not None and age < 45
-        row(bool(v) and fresh, "yt-dlp", f"{v or 'not installed'}" + (f", {age:.0f} days old" if age else ""),
-            'pip install -U "yt-dlp[default,deno]"')
-        js = next((r for r in ("deno", "node", "bun") if shutil.which(r)), None)
-        row(bool(js), "JS runtime", js or "", "YouTube needs one: install deno (or pip install deno)")
-        ok &= bool(v)
-    gpu_ok, gpu_note = gpu_status()
-    row(gpu_ok, "Whisper GPU", gpu_note)
-    row(importlib.util.find_spec("sherpa_onnx") is not None or bool(shutil.which("uv")), "speaker labels",
-        "sherpa-onnx" + (" (via uv when needed)" if importlib.util.find_spec("sherpa_onnx") is None else ""),
-        "pip install sherpa-onnx")
+        extra.append("faster-whisper")
+    sh = importlib.util.find_spec("sherpa_onnx") is not None
+    row("OK" if sh else "-", "sherpa-onnx", "speaker labels with --diarize (optional)",
+        "" if sh else pip_install("sherpa-onnx"))
     size = dir_size(base) / 1e9 if base.exists() else 0
-    print(f"  Output dir: {base} ({size:.2f} GB; see --list / --clean DAYS)")
-    print("All required parts present." if ok else "Some required parts are missing.")
+    print(f"  Results: {base} ({size:.2f} GB; --list shows them, --clean DAYS deletes old ones)")
+    ok = len(tools) == 2 and not need
+    if ok:
+        print("Everything required is installed." + (f" Recommended: {pip_install(' '.join(extra))}" if extra else ""))
+    else:
+        print("Some required parts are missing. ytview installs nothing itself; to install them:")
+        if need or extra:
+            print(f"  {pip_install(' '.join(need + extra))}")
+        if len(tools) < 2:
+            print("  ffmpeg: winget install ffmpeg (Windows) / brew install ffmpeg (macOS) / sudo apt install ffmpeg")
     return 0 if ok else 1
 
 
@@ -1379,7 +1492,7 @@ def get_transcript(plan: dict, args, base: Path, out_dir: Path, work_dir: Path, 
 
 def run_pipeline(args, base: Path) -> int:
     t_start = time.time()
-    ytdlp = YtDlp(base / ".state", args.cookies_from)
+    ytdlp = YtDlp()
     local = Path(args.source).expanduser()
     is_local = local.is_file()
     if is_local:
@@ -1498,8 +1611,9 @@ def run_pipeline(args, base: Path) -> int:
 
     # ---- frames
     t0, t1 = rng if rng else (0.0, duration or (probe(media)["duration"] if media else 0.0))
-    frames, keep, sheets, overview = [], [], [], []
-    dedupe = not args.no_dedupe
+    frames, keep, sheets, overview, skipped = [], [], [], [], 0
+    # a range answers a question about a moment: show every visible change there
+    mode = "all" if args.no_dedupe else ("sensitive" if args.sensitive or rng else "normal")
     if has_video:
         if clip is not None:
             frames = extract_frames(clip, work_dir / "frames", interval, args.frame_width, seek=t0 - clip_start,
@@ -1511,13 +1625,14 @@ def run_pipeline(args, base: Path) -> int:
             frames = extract_frames(media, work_dir / "frames", interval, args.frame_width)
         if not frames:
             raise UserError("No frames could be extracted from the video")
-        keep = scan_frames(frames, work_dir, args.dedupe_threshold, max_gap, dedupe)
-        sheets = build_sheets(frames, keep, work_dir, args.cols, args.rows, args.tile_width, interval, dedupe,
-                              end_t=t1)
+        keep, busy, skipped = scan_frames(frames, work_dir, args.dedupe_threshold, max_gap, mode)
+        sheets = build_sheets(frames, keep, work_dir, args.cols, args.rows, args.tile_width, interval, mode != "all",
+                              end_t=t1, busy=busy)
         if len(sheets) > 4 and not rng:
             overview = build_overview(frames, keep, work_dir, t0, t1)
         log(f"Frames: {len(frames)}, shown {len(keep)} on {len(sheets)} sheets"
-            + (f", overview {len(overview)}" if overview else ""))
+            + (f", overview {len(overview)}" if overview else "")
+            + (f"; {skipped} more had only small changes (--sensitive shows them)" if skipped else ""))
     elif media is not None:
         warn("No video stream: the timeline has speech only.")
     (work_dir / "sheets.json").write_text(json.dumps(sheets), encoding="utf-8")
@@ -1529,12 +1644,13 @@ def run_pipeline(args, base: Path) -> int:
         lines = [l for l in lines if l["end"] >= t0 and l["start"] <= t1]
     tl = work_dir / "timeline.md"
     write_timeline(tl, info, sheets=sheets, lines=lines, speech=speech, interval=interval, n_frames=len(frames),
-                   n_kept=len(keep), dedupe=dedupe, overview=overview, t0=t0, t1=t1, rng=rng, speakers=speakers)
+                   n_kept=len(keep), mode=mode, overview=overview, t0=t0, t1=t1, rng=rng, speakers=speakers)
     summary = {
         "dir": str(work_dir), "timeline": str(tl), "duration": fmt_ts(duration),
         "range": [fmt_ts(t0, 1), fmt_ts(t1, 1)] if rng else None,
         "sheets": len(sheets), "seconds_per_sheet": round((t1 - t0) / len(sheets), 1) if sheets else None,
-        "overview": overview, "frames": len(frames), "frames_shown": len(keep),
+        "overview": overview, "frames": len(frames), "frames_shown": len(keep), "frame_mode": mode,
+        "small_changes_skipped": skipped,
         "est_tokens_all_sheets": est_tokens(sheets), "speech": speech, "speakers": speakers,
         "yt_dlp": ytdlp.used, "elapsed_s": round(time.time() - t_start, 1), "warnings": WARNINGS,
     }
@@ -1558,8 +1674,12 @@ def parse_args(argv: list[str]):
     r.add_argument("--to", metavar="TIME", help="end of the part to watch (mm:ss)")
     v = ap.add_argument_group("frames")
     v.add_argument("--interval", type=float, default=None, help="seconds between frames (default 1; 0.5 for short ranges)")
+    v.add_argument("--sensitive", action="store_true",
+                   help="also show frames where only small details changed: charts, prices, scores, code "
+                        "(always on inside --from/--to)")
     v.add_argument("--no-dedupe", action="store_true", help="show every frame, even unchanged ones")
-    v.add_argument("--dedupe-threshold", type=float, default=10.0, help="change needed to show a frame (0-255, default 10)")
+    v.add_argument("--dedupe-threshold", type=float, default=10.0,
+                   help="how big a change shows a frame without --sensitive (0-255, default 10)")
     v.add_argument("--max-gap", type=float, default=None, help="show a frame at least every N seconds (default 10; 5 in a range)")
     v.add_argument("--frame-width", type=int, default=1280, help="max width of saved frames")
     v.add_argument("--max-height", type=int, default=720, help="max downloaded video height")
@@ -1579,7 +1699,6 @@ def parse_args(argv: list[str]):
     s.add_argument("--speakers", type=int, default=None, help="number of speakers, if known")
     o = ap.add_argument_group("other")
     o.add_argument("--out", default=None, help="results dir (default ~/claude-yt-viewer or $YTVIEW_OUT)")
-    o.add_argument("--cookies-from", default=None, help="browser to read YouTube cookies from (chrome, firefox, edge...)")
     o.add_argument("--refresh", action="store_true", help="fetch the video information again")
     o.add_argument("--version", action="version", version=f"ytview {VERSION}")
     args = ap.parse_args(argv)
@@ -1592,8 +1711,6 @@ def parse_args(argv: list[str]):
 
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
-    if argv[:1] == ["--diarize-worker"]:
-        return diarize_worker(argv[1:])
     ap, args = parse_args(argv)
     base = Path(args.out).expanduser() if args.out else default_out_dir()
     try:
@@ -1607,9 +1724,6 @@ def main(argv: list[str] | None = None) -> int:
             ap.error("a video URL or file is required (or --check / --list / --clean)")
         if args.frame:
             return cmd_frame(args.source, args.frame, base)
-        rc = maybe_bootstrap(argv)
-        if rc is not None:
-            return rc
         missing = [t for t in ("ffmpeg", "ffprobe") if not shutil.which(t)]
         missing += [m for m in ("PIL", "numpy") if importlib.util.find_spec(m) is None]
         if missing:

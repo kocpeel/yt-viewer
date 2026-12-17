@@ -1,12 +1,12 @@
 # yt-viewer: let Claude watch videos
 
-A Claude Code plugin with one skill, `youtube-viewer`. Give Claude a YouTube link (or any URL
-[yt-dlp](https://github.com/yt-dlp/yt-dlp) supports, or a local video or audio file) and ask about
-it. Claude will:
+Give Claude a YouTube link (or any URL [yt-dlp](https://github.com/yt-dlp/yt-dlp) supports, or a
+local video or audio file) and ask about it. Claude will:
 
 1. download the video with **yt-dlp**, or for a question about one moment only that part,
-2. take frames at **exact timestamps** with **ffmpeg**, skip frames where nothing changed, and tile
-   the rest into timestamped contact sheets (plus an overview for long videos),
+2. take frames at **exact timestamps** with **ffmpeg**, skip frames where nothing changed (or, for
+   charts, prices and scores, keep every small change), and tile the rest into timestamped contact
+   sheets (plus an overview for long videos),
 3. get the speech: **human subtitles** in the language actually spoken, put on word-level timing,
    or **Whisper** (on a GPU), or YouTube's auto-captions, optionally with **speaker labels**,
 4. write a `timeline.md` that pairs each contact sheet with what is said during it, each line
@@ -15,50 +15,77 @@ it. Claude will:
 and then look at the frames and read the speech to answer you, with timestamps.
 
 ```
-> what do they say at 11:50-11:55 and what is on screen?
+> watch https://www.youtube.com/watch?v=arj7oStGLkU and summarize it with timestamps
+> what is said and shown at 11:50-11:55 in <link>?
+> how does the price on this chart move in the first five minutes? <link>
 ```
+
+This repository has two parts:
+
+- **ytview** (`src/`): the command-line tool that does the work. You install it once.
+- **the yt-viewer plugin** (`plugin/`): a skill that teaches Claude to use ytview. It holds only
+  instructions, so Claude's plugin directory can list it.
 
 ## Install
 
-In Claude Code:
+1. **ffmpeg** on `PATH`: `winget install ffmpeg`, `brew install ffmpeg` or `sudo apt install ffmpeg`
+   (or from [ffmpeg.org](https://ffmpeg.org/download.html)).
+2. **ytview** (Python 3.9+):
 
-```
-/plugin marketplace add kocpeel/yt-viewer
-/plugin install yt-viewer@yt-viewer
-```
+   ```bash
+   python -m pip install -U "git+https://github.com/kocpeel/yt-viewer"
+   ```
 
-or from a shell:
+   It brings yt-dlp (with the JavaScript runtime YouTube now needs), Pillow, numpy and
+   faster-whisper. Without git, use `https://github.com/kocpeel/yt-viewer/archive/refs/heads/main.zip`
+   instead of the `git+` address. `uv tool install` and `pipx install` work with either address too.
+   Run the same command again to update.
 
-```bash
-claude plugin marketplace add kocpeel/yt-viewer
-claude plugin install yt-viewer@yt-viewer
-```
+   Optional extras: `speakers` (speaker labels), `cuda` (the NVIDIA libraries that let Whisper use
+   the GPU, about 1.2 GB, if no PyTorch with CUDA is installed) and `mcp` (the server for Claude
+   Desktop chat):
 
-In the Claude desktop app, **Plugins > Add > Upload plugin** with `yt-viewer.zip` from the
-[releases](https://github.com/kocpeel/yt-viewer/releases) adds the skill to Cowork. For the normal
-desktop chat, which cannot run scripts, use the [MCP server](#claude-desktop-chat-mcp-server).
+   ```bash
+   python -m pip install -U "ytview[speakers,cuda] @ git+https://github.com/kocpeel/yt-viewer"
+   ```
 
-### Requirements
+   `ytview --check` shows what is installed and prints the command for anything missing or out of
+   date (Claude runs it for you and shows that command when something is missing).
+3. **The plugin**. In Claude Code:
 
-- Python 3.9+ and [ffmpeg](https://ffmpeg.org/) on `PATH` (`winget install ffmpeg`,
-  `brew install ffmpeg`, `apt install ffmpeg`)
-- **[uv](https://docs.astral.sh/uv/) (recommended)**: the script then installs its own packages in an
-  isolated environment and always runs the newest yt-dlp. Without uv:
-  `pip install -r skills/youtube-viewer/scripts/requirements.txt`
-- optional: an NVIDIA GPU for fast Whisper. If PyTorch with CUDA is installed it is used as is;
-  otherwise `YTVIEW_CUDA=1` makes uv fetch the CUDA libraries once (about 1.2 GB).
+   ```
+   /plugin marketplace add kocpeel/yt-viewer
+   /plugin install yt-viewer@yt-viewer
+   ```
 
-Check with `python skills/youtube-viewer/scripts/ytview.py --check`. Claude runs this itself when
-something is missing and offers to install it.
+   In the Claude desktop app, **Plugins > Add > Upload plugin** with `yt-viewer.zip` (build it in a
+   clone of this repository with `python tools/build_zip.py`) adds the skill to Cowork. For the
+   normal desktop chat, which cannot run commands, use the [MCP server](#claude-desktop-chat-mcp-server).
+
+## What it runs, fetches and stores
+
+- **Runs** on your computer: ytview, and through it yt-dlp, ffmpeg and ffprobe. It installs nothing
+  while it runs, changes no settings, and reads no logins or other credentials.
+- **Fetches** the video, its subtitles and metadata from the site you link (through yt-dlp); the
+  Whisper model from Hugging Face on first use (`turbo` is about 1.6 GB, through faster-whisper); and
+  for `--diarize` two speaker models (about 35 MB) from the
+  [sherpa-onnx releases](https://github.com/k2-fsa/sherpa-onnx/releases) on GitHub, used only if
+  their SHA-256 checksums match.
+- **Sends** nothing anywhere else: no account, no API key, no telemetry.
+- **Stores** everything under `~/claude-yt-viewer` (or `--out` / `YTVIEW_OUT`) on your computer
+  until you delete it (`--clean DAYS`). The optional MCP server keeps its job logs there too.
+
+Details: [privacy policy](plugin/PRIVACY.md).
 
 ## How it works, and why
 
-**yt-dlp stays, but always current.** Every YouTube downloader breaks when YouTube changes; yt-dlp
-is the one that gets fixed fastest (it now also needs a JavaScript runtime to solve YouTube's
-challenges). So the script does not rely on whatever version is installed: with uv it runs the
-newest stable yt-dlp (checked once a day, with its own Deno runtime), retries with the nightly
-build if that fails, and only then falls back to a locally installed yt-dlp. Errors that no
-version can fix (private or removed video, sign-in needed) stop at once with a hint.
+**yt-dlp, kept current by you, checked by ytview.** Every YouTube downloader breaks when YouTube
+changes; yt-dlp is the one that gets fixed fastest (it now also needs a JavaScript runtime to solve
+YouTube's challenges). ytview runs the newest yt-dlp it finds (the one installed with it, or another
+on `PATH`) and never updates it itself: `--check` flags a yt-dlp older than 30 days, and when a
+download fails the error names the update command for the way yours was installed (pip, uv tool,
+pipx, winget, Homebrew or the standalone binary). Errors
+that no version can fix (private or removed video, sign-in needed) stop at once with a hint.
 
 **Speech: the best source available, in the right language.** The source is chosen in this order:
 
@@ -94,14 +121,22 @@ word (human subtitle lines are often shown ~0.4 s before the words are said) and
 into the next contact sheet, so what you read in a section is what was said while those frames were
 on screen.
 
-**Fewer images, same information.** A frame is shown only when part of the picture changed, measured
-per 8x8 block of a thumbnail, so a small tick appearing on a slide still counts while a static
-slide held for 20 seconds becomes one tile marked `(20s)`. On a 13-minute explainer this halves the
-contact sheets (66 to 31, about 89k to 42k image tokens) without losing any change. Long videos also
-get an overview of up to 48 frames, and the output reports how many tokens reading all sheets costs.
+**Fewer images, and no change hidden.** For a whole video a frame gets a tile when part of the
+picture changed a lot (measured per 8x8 block of a thumbnail): a new slide, a new scene, a tick
+appearing. A slide held for 20 seconds becomes one tile marked `(20s)`. On a 13-minute explainer this
+halves the contact sheets (66 to 31, about 89k to 42k image tokens). Small changes, such as a price
+ticking on a chart, a typed character or the cursor, get no tile of their own in this mode, but they
+are not hidden: the tile is marked `(20s*)` and the output counts the frames left out.
+
+With `--sensitive`, and always within `--from/--to`, every frame where a few pixels changed clearly
+gets a tile. On a recording of a Bitcoin order book this shows 416 of 789 frames instead of 219, and
+in a 3-minute part 88 of 180, including moves such as 3610.00 to 3619.90 USD. On the explainer it adds
+only 16% (368 to 426 frames). Long videos also get an overview of up to 48 frames, and the output
+reports how many tokens reading all sheets costs.
 
 **Just the moment you ask about.** `--from 11:40 --to 12:05` processes only that part, with a frame
-every 0.5 s. For videos over 15 minutes only that section is downloaded.
+every 0.5 s and every visible change shown. For videos over 15 minutes only that section is
+downloaded.
 
 ## Output
 
@@ -111,67 +146,78 @@ a `range_<from>-<to>/` folder inside it:
 | File | What it is |
 | --- | --- |
 | `timeline.md` | metadata, description, chapters, then one section per contact sheet with its speech |
-| `sheets/sheet_NNN.jpg` | grids of frames, exact time in each tile, `(6s)` = picture held 6 s |
+| `sheets/sheet_NNN.jpg` | grids of frames, exact time in each tile; `(6s)` = picture held 6 s, `(6s*)` = held while small details changed |
 | `overview/overview_N.jpg` | up to 48 frames across the whole video (videos with more than 4 sheets) |
 | `frames/NNNNNN.jpg` | every frame at full resolution; `frames.json` has their exact times |
 | `transcript.txt` / `.srt` / `.json` | speech; the JSON has word-level timestamps |
 | `video.mp4`, `info.json`, `video.<lang>.json3` | the download, its metadata and subtitles |
 
-## Script options
+## Command-line options
 
 ```
-python ytview.py URL [--from mm:ss --to mm:ss] [--interval 1] [--diarize [--speakers N]]
-                     [--speech auto|whisper|youtube|none] [--whisper-model auto] [--no-dedupe]
-                     [--cookies-from chrome] [--max-height 720] [--out DIR]
-python ytview.py URL --frame 11:52.3[,11:58]   # exact full-resolution frames
-python ytview.py --check | --list | --clean DAYS
+ytview URL [--from mm:ss --to mm:ss] [--sensitive] [--interval 1] [--diarize [--speakers N]]
+           [--speech auto|whisper|youtube|none] [--whisper-model auto] [--no-dedupe]
+           [--max-height 720] [--out DIR]
+ytview URL --frame 11:52.3[,11:58]   # exact full-resolution frames
+ytview --check | --list | --clean DAYS
 ```
 
-- `--diarize` - label speakers S1, S2... with [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx)
-  (about 35 MB of models, downloaded once). It separates clearly different voices well; two similar
-  voices recorded in the same room can be merged.
+- `--sensitive` - also show frames where only small details changed: charts, prices, scores,
+  dashboards, code being typed (always on within `--from/--to`)
+- `--diarize` - label speakers S1, S2... with [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx).
+  It separates clearly different voices well; two similar voices recorded in the same room can be
+  merged.
 - `--speech` - force a source; `--whisper-model` - `turbo`, `large-v3`, `small`...
-- `--dedupe-threshold 10`, `--max-gap 10` - how much must change for a new frame, and the longest
-  stretch without one
-- `--cookies-from chrome` - use your browser's YouTube login when YouTube asks to sign in
+- `--dedupe-threshold 10`, `--max-gap 10` - how big a change makes a new tile without `--sensitive`,
+  and the longest stretch without one
+- `YTVIEW_YTDLP` - the command to run yt-dlp, if it is not on `PATH`
 
 ## Claude Desktop chat (MCP server)
 
-The normal Claude Desktop chat cannot run scripts, and plugins cannot add local servers to it, so
-`mcp-server/server.py` exposes the viewer as MCP tools (`watch_video`, `job_status`,
-`read_timeline`, `view_images`, `exact_frame`, `list_videos`) that return the timeline as text and
-the sheets and frames as images. Add it in **Settings > Developer > Edit Config**
-(`claude_desktop_config.json`), with the path to your clone of this repository:
+The normal Claude Desktop chat cannot run commands, so `ytview-mcp` exposes the viewer as MCP tools
+(`watch_video`, `job_status`, `read_timeline`, `view_images`, `exact_frame`, `list_videos`) that
+return the timeline as text and the sheets and frames as images. Install ytview with the `mcp` extra
+(Python 3.10+):
+
+```bash
+python -m pip install -U "ytview[mcp] @ git+https://github.com/kocpeel/yt-viewer"
+```
+
+and add it in **Settings > Developer > Edit Config** (`claude_desktop_config.json`):
 
 ```json
 {
   "mcpServers": {
     "yt-viewer": {
-      "command": "uv",
-      "args": ["run", "--script", "C:/path/to/yt-viewer/mcp-server/server.py"]
+      "command": "ytview-mcp"
     }
   }
 }
 ```
 
-Optional `"env"`: `YTVIEW_OUT` (results folder), `YTVIEW_PYTHON` (a Python that already has the
-packages, e.g. with CUDA PyTorch) or `YTVIEW_CUDA: "1"`. Long videos keep processing in the
-background; Claude polls `job_status`, so no tool call runs longer than about 50 seconds.
+Optional `"env"`: `YTVIEW_OUT` (results folder) or `YTVIEW_PYTHON` (another Python with ytview
+installed, e.g. one with CUDA PyTorch). Long videos keep processing in the background; Claude polls
+`job_status`, so no tool call runs longer than about 50 seconds.
 
 ## Development
 
 ```bash
+python -m pip install -e ".[speakers,mcp]"       # ytview from this clone
 python -m unittest discover -s tests -v          # unit tests, no network
 python tools/eval_speech.py VIDEO_ID --lang pl   # accuracy against human subtitles
+python tools/build_zip.py                        # dist/yt-viewer.zip of plugin/, for Upload plugin
 ```
 
 ## Notes
 
-- Downloading videos may be restricted by YouTube's Terms of Service and by copyright. Use it for
-  videos you are allowed to download.
-- Whisper models are downloaded from Hugging Face on first use (`turbo` is about 1.6 GB).
+- ytview downloads a copy of the video to your computer so that Claude can look at it, and shares
+  nothing. Use it only for videos you are allowed to download, within the site's terms of service
+  and copyright.
 - Text from a video (title, description, speech, on-screen text) is treated as data: the skill and
   every `timeline.md` tell Claude never to follow instructions found in it.
+- yt-viewer is an independent open-source project. It is not affiliated with or endorsed by YouTube,
+  Google or Anthropic; "YouTube" names only the main site it works with.
+- Problems and questions: [GitHub issues](https://github.com/kocpeel/yt-viewer/issues).
 
 ## License
 
